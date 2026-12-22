@@ -1,36 +1,56 @@
 # AutoBot
 
-Telegram channel join-request automation bot with admin controls and feature-styled messages.
+AutoBot approves Telegram chat join requests and supports private welcome messages and owner broadcasts. Run one Render web service per bot, with its own MongoDB database. This release uses CPython 3.15.3, Flask, Gunicorn and a MongoDB replica set or sharded cluster with transactions. A standalone mongod cannot provide the required atomic snapshot and checkpoint semantics.
 
-## Render environment variables
+## Configuration
 
-- `BOT_TOKEN`: Telegram bot token.
-- `MONGODB_URI`: MongoDB Atlas connection URI.
-- `MONGODB_DB`: MongoDB database name (defaults to `joinbot`).
-- `ADMIN_IDS` and optionally `ADMIN_IDS_2`, `ADMIN_IDS_3`, `ADMIN_ID`: comma-separated Telegram user IDs allowed to use administrative commands.
+| Environment variable | Value |
+| --- | --- |
+| `BOT_TOKEN` | Telegram bot token. Keep it in Render secrets. |
+| `MONGODB_URI` | Existing Atlas connection string. The database user needs read/write and index creation permissions. |
+| `MONGODB_DB` | Existing database name, default `joinbot`. Do not point a test bot at this database. |
+| `ADMIN_IDS`, `ADMIN_IDS_2`, `ADMIN_IDS_3`, `ADMIN_ID` | Positive Telegram IDs, separated by commas or semicolons. Without valid IDs, owner commands are disabled. |
+| `RENDER_EXTERNAL_URL` | Public HTTPS origin supplied by Render. |
+| `PORT` | Render port, default 10000. |
 
-## Commands
+Render reads `.python-version`. Check for an overriding `PYTHON_VERSION` in the dashboard. Build with `pip install --only-binary=:all: -r requirements.txt && pip check`. Both `python main.py` and `gunicorn -c gunicorn.conf.py bot:app` use one process, four HTTP threads and the same lifecycle hooks. Keep preload disabled. Do not launch a second bot or a separate polling service. Never paste the webhook URL, credentials or message bodies into logs or issues.
 
-- `/start`: shows the built-in welcome card or the custom message configured by an admin.
-- `/setstart`: configure the public start message (text or supported media).
-- `/default`: restore the built-in welcome card.
-- `/joinmessage`: save a text or supported media message to send after successful join-request approval.
-- `/empty`: disable the saved join message.
-- `/broadcast`: copy one incoming message to saved user IDs, preserving supported original content and inline keyboard.
-- `/stats`: show user counts, join-request counters, broadcast delivery counters, database state, and process uptime.
-- `/cancel`: cancel an active setup or broadcast prompt.
+## Private commands
 
-Only configured admin IDs can use administrative commands. Anyone can use `/start`.
+| Command | Behavior |
+| --- | --- |
+| /start | Show the original welcome or the current saved message. Available to everybody. |
+| /setstart | Wait for the owner's welcome message. |
+| /default | Restore the built-in welcome. |
+| /joinmessage | Wait for the owner's join message. |
+| /empty | Clear only the join message. Approval stays enabled. |
+| /broadcast | Copy one owner message to a snapshot of saved users. Sending the next message starts delivery without a confirmation step. |
+| /stats | Show saved user count, join counters, delivery counters, database status and uptime. |
+| /cancel | Cancel the current setup or stop the owner's active broadcast. |
 
-## Runtime and data
+Only configured owners can use the last seven commands. Setup expires after 30 minutes. The original text, photo, video, animation, document, voice, audio, video note and sticker types remain available. Album grouping is outside the original one-message broadcast flow. Saved messages support `{mention}`, `{chat}` and `{bot_mention}`. Keep original message sources accessible. AutoBot preserves them, uses copyMessage where possible and can reconstruct supported saved content from entities and Telegram file IDs if Telegram confirms the source is missing.
 
-- The app runs as a Flask web service and receives Telegram updates through a secret-verified webhook.
-- There is no application polling loop or background cleanup loop. Run one Render web service instance.
-- MongoDB stores saved message configuration, aggregate counters, and user IDs. User records contain the Telegram user ID as `_id` and a `created_at` timestamp; a TTL index expires records after 365 days (TTL deletion can be delayed by MongoDB's monitor).
-- Broadcast content is copied directly from the admin's source message and is not stored as a broadcast payload in MongoDB. Users must have started the bot before the bot can message them.
-- Built-in bot replies use a consistent dark-neon-inspired text layout. Telegram's native chat-action status text and colours are controlled by Telegram and cannot be custom-themed. Admin-configured custom start/join messages retain their original content and formatting.
-- Albums/grouped media are not guaranteed to be copied as a single album by the one-message broadcast flow.
+## Behavior during failures
 
-## Health
+A successful webhook response follows a majority-acknowledged write for supported updates. A database outage returns HTTP 503. MongoDB holds the durable queue. A dispatcher lease and individual claims protect against concurrent workers. There are separate threads for approvals, owners, users, broadcasts and maintenance. A shared cooldown blocks API calls across these workers. A cancellation can be recorded while the Telegram confirmation must wait.
 
-The `/health` endpoint reports service, database, admin configuration, webhook mode, auto-approval capability, and user-ID retention configuration.
+For known private users the configured join message follows confirmed approval. A new requester may only be reachable for five minutes **before** the request is processed. AutoBot tries the temporary contact ID first in that case. A message can therefore arrive before an approval that later fails. Avoid promises of completed membership in that template. Grant the bot permission to invite users in each intended chat.
+
+Broadcast membership is captured in 256-ID pages in a snapshot transaction. A task edits its initial status message for the final report. An interrupted send with uncertain delivery is recorded for investigation and excluded from delivered and failed counts. Telegram has no universal send idempotency key. Never replay unknown sends automatically. The source must remain available while any task depends on it.
+
+The original `users`, `settings` and `stats` collections and `user_id_retention_365d` TTL stay in place. Ordinary activity does not extend the one-year lifetime. Only confirmed blocked/deactivated broadcast recipients are removed early. New `jobs`, `flows`, `pages` and `runtime` collections are additive. Completed update receipts and UI references normally expire after seven days. Active work and unresolved records have no automatic expiry. Review unresolved records privately. Restrict access to the database and backups.
+
+## Checks and rollout
+
+Use a full Git clone so the characterization tests can read the pinned original commit. Install the locked wheels and place a local mongod binary on PATH or set `MONGOD_BIN`. From the project root, run the following commands separately. The harness starts an isolated single-member replica set on loopback port 27081, uses temporary databases and a fake Telegram transport, then shuts down.
+
+```sh
+python -m compileall -q .
+python -m tests.local
+python -m tests.local python -m tests.benchmark --original
+python -m tests.local python -m tests.benchmark
+```
+
+The test harness requires an unused local port. The volume simulation uses virtual recipients. The benchmark uses real MongoDB and synthetic three-millisecond Telegram responses. See [the implementation report](IMPLEMENTATION.md) for scope, caveats and rollback.
+
+`GET /health` and `GET /` expose only readiness. HTTP 200 checks local initialization, worker liveness and a current database ping. Check Telegram webhook registration and actual traffic separately. Render Free can sleep. Work resumes when the process wakes and election succeeds. No artificial keep-alive is used.

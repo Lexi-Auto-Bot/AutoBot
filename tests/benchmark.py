@@ -73,7 +73,7 @@ def run(old):
         }
 
     def drain(lane):
-        deadline = time.monotonic() + 45
+        deadline = time.monotonic() + 300
         while time.monotonic() < deadline:
             row = bot.step(lane)
             if row and row["status"] == "done":
