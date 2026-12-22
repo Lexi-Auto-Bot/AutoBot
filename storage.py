@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from pymongo import ReturnDocument
+from pymongo.errors import AutoReconnect
 from pymongo.read_concern import ReadConcern
 from pymongo.write_concern import WriteConcern
 
@@ -149,6 +150,13 @@ class Queue:
         result = self.db.jobs.update_one(
             {"_id": mid}, {"$setOnInsert": item}, upsert=True
         )
+        if result.matched_count:
+            # A no-op upsert on a concurrent retry need not wait for the first writer.
+            prior = self.db.jobs.with_options(
+                read_concern=ReadConcern("majority")
+            ).find_one({"_id": mid}, {"_id": 1})
+            if prior is None:
+                raise AutoReconnect("Inbox durability not yet established")
         log.debug("webhook lane=%s duplicate=%s", lane, result.matched_count == 1)
         self.wake(lane)
         return lane

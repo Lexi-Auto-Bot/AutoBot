@@ -2,10 +2,10 @@ import os
 import unittest
 from unittest.mock import Mock, patch
 
-from pymongo.errors import AutoReconnect
 import requests
+from pymongo.errors import AutoReconnect
 
-from bot import create_app, HEADER
+from bot import HEADER, create_app
 from settings import Config
 from telegram import Transport
 from tests.test_engine import join

@@ -8,7 +8,7 @@ from storage import finish, inc, job
 PAGE = 256
 
 
-def snapshot(db, session, key, message, now):
+def snapshot(db, session, key, message, now, prompt_id=None):
     cursor = (
         db.users.find({}, {"_id": 1}, session=session).sort("_id", 1).batch_size(PAGE)
     )
@@ -27,6 +27,7 @@ def snapshot(db, session, key, message, now):
             owner=message["chat"]["id"],
             source=message["message_id"],
             markup=message.get("reply_markup"),
+            prompt_id=prompt_id,
             total=total,
             sent=0,
             failed=0,
@@ -107,14 +108,40 @@ def deliver(q, item):
                     ),
                 },
             )
-            q.patch(
-                item,
-                stage="copy",
-                progress=reply.value["message_id"] if reply.kind == "ok" else None,
-                progress_outcome=reply.kind,
-                flight=None,
-                attempt=0,
-            )
+            values = {
+                "stage": "copy",
+                "progress": reply.value["message_id"] if reply.kind == "ok" else None,
+                "progress_outcome": reply.kind,
+                "flight": None,
+                "attempt": 0,
+            }
+            if reply.kind == "ok" and item.get("prompt_id"):
+
+                def started(s):
+                    q.db.jobs.insert_one(
+                        job(
+                            "prompt-" + item["_id"],
+                            "maintenance",
+                            q.clock(),
+                            method="deleteMessages",
+                            payload={
+                                "chat_id": owner,
+                                "message_ids": [item["prompt_id"]],
+                            },
+                        ),
+                        session=s,
+                    )
+                    q.db.flows.update_one(
+                        {"_id": owner, "reply_id": item["prompt_id"]},
+                        {"$unset": {"reply_id": ""}},
+                        session=s,
+                    )
+                    return q.patch(item, s, **values)
+
+                item.update(q.transaction(started))
+                q.wake("maintenance")
+            else:
+                q.patch(item, **values)
     if item["stage"] == "copy":
         part = None
         # Relinquish the lease regularly so another owner's task gets a turn.
@@ -164,6 +191,8 @@ def deliver(q, item):
     if item.get("progress"):
         payload["message_id"] = item["progress"]
         reply = q.call(item, "editMessageText", payload)
+        if reply.reason == "edit_missing":
+            q.park(item, q.clock(), progress=None)
     else:
         reply = q.call(item, "sendMessage", payload)
     result = (

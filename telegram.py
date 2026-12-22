@@ -84,6 +84,7 @@ def classify(method, data, status=200, header=None):
             ("user is deactivated", "deactivated"),
             ("message to copy not found", "source_missing"),
             ("message to copy is not found", "source_missing"),
+            ("message to edit not found", "edit_missing"),
             ("chat not found", "chat"),
             ("not enough rights", "permission"),
             ("can't initiate", "contact"),

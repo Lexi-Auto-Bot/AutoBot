@@ -2,6 +2,7 @@
 
 import logging
 import time
+from hashlib import sha256
 
 import broadcast
 import messages as ui
@@ -57,8 +58,9 @@ class Engine(Queue):
         mid = msg["message_id"]
         admin = uid in self.admins
         now = self.clock()
-        register(db, s, uid, utc(item["accepted"]))
         cmd = command_of(msg)
+        if s is not None:
+            register(db, s, uid, utc(item["accepted"]))
         if not admin and cmd != "start":
             return self.patch(item, s, **finish(now))
         flow = (db.flows.find_one({"_id": uid}, session=s) or {}) if admin else {}
@@ -69,7 +71,8 @@ class Engine(Queue):
         record = None
         remove_input = cmd in ui.COMMANDS
         if cmd == "start":
-            inc(db, s, starts=1)
+            if s is not None:
+                inc(db, s, starts=1)
             record = db.settings.find_one({"_id": "start_message"}, session=s)
             if not record:
                 reply = ui.welcome(user)
@@ -78,7 +81,7 @@ class Engine(Queue):
             reply = ui.prompt(cmd)
         elif cmd == "cancel":
             cancelled = False
-            if not mode:
+            if not mode or mode == "broadcast":
                 cancelled = broadcast.cancel(db, s, uid, now)
             was_broadcast = cancelled or mode == "broadcast"
             mode = None
@@ -139,7 +142,9 @@ class Engine(Queue):
                     "📣",
                 )
             else:
-                broadcast.snapshot(db, s, "b" + str(item["_id"]), msg, now)
+                broadcast.snapshot(
+                    db, s, "b" + str(item["_id"]), msg, now, flow.get("reply_id")
+                )
             mode = None
         elif mode in SETTINGS:
             saved = ui.saved_record(SETTINGS[mode], msg)
@@ -185,11 +190,37 @@ class Engine(Queue):
             reply=reply,
             record=record,
             remove_input=remove_input,
+            register_after=s is None,
         )
 
     def message(self, item):
         if item["stage"] == "new":
-            item.update(self.transaction(lambda s: self.prepare(item, s)))
+            message = item["update"]["message"]
+            if item["lane"] == "admin" and command_of(message) == "stats":
+                action = job(
+                    "a" + str(item["_id"]),
+                    "maintenance",
+                    self.clock(),
+                    method="sendChatAction",
+                    payload={"chat_id": message["chat"]["id"], "action": "typing"},
+                    parent=item["_id"],
+                    parent_claim=item["claim"],
+                )
+                action["due"] += 0.8
+                self.db.jobs.update_one(
+                    {"_id": action["_id"]}, {"$setOnInsert": action}, upsert=True
+                )
+                self.wake("maintenance")
+            if (
+                item["lane"] == "user"
+                and command_of(message) == "start"
+                and message["from"]["id"] not in self.admins
+            ):
+                # Public /start originally replied before registration. Its durable reply
+                # stage lets the same completion transaction handle crash recovery.
+                self.prepare(item, None)
+            else:
+                item.update(self.transaction(lambda s: self.prepare(item, s)))
             if item["lane"] == "admin":
                 self.wake("bulk")
             if item["status"] == "done":
@@ -206,6 +237,9 @@ class Engine(Queue):
             )
 
         def complete(s):
+            if item.get("register_after"):
+                register(self.db, s, uid, utc(item["accepted"]))
+                inc(self.db, s, starts=1)
             if reply.kind == "ok":
                 flow = self.db.flows.find_one({"_id": uid}, session=s) or {}
                 obsolete = []
@@ -339,7 +373,8 @@ class Engine(Queue):
 
     def approval(self, item, ok, reason):
         def commit(s):
-            inc(self.db, s, **({"approved": 1} if ok else {"failed": 1}))
+            if reason != "unverified":
+                inc(self.db, s, **({"approved": 1} if ok else {"failed": 1}))
             values = {"approved": ok, "approval_reason": reason}
             if ok and item["later"]:
                 values.update(stage="after", flight=None, attempt=0)
@@ -362,9 +397,25 @@ class Engine(Queue):
     def maintenance(self, item):
         method = item["method"]
         payload = item["payload"]
+        # Native actions expire when the parent claim completes, even after FloodWait.
+        if method == "sendChatAction" and (
+            self.clock() > item["accepted"] + 5
+            or not self.db.jobs.find_one(
+                {
+                    "_id": item["parent"],
+                    "claim": item["parent_claim"],
+                    "stage": "new",
+                    "status": "pending",
+                },
+                {"_id": 1},
+            )
+        ):
+            self.patch(item, **finish(self.clock(), "obsolete", payload=None))
+            return
         if method in ("getWebhookInfo", "setWebhook"):
             cfg = self.config
             desired = cfg.public_url + cfg.path
+            fingerprint = sha256(desired.encode()).hexdigest()
             allowed = ["message", "chat_join_request"]
             if method == "getWebhookInfo":
                 info = self.call(item, method, {})
@@ -376,7 +427,7 @@ class Engine(Queue):
                     return
                 if (
                     marker
-                    and marker.get("url") == desired
+                    and marker.get("fingerprint") == fingerprint
                     and info.value.get("url") == desired
                     and set(info.value.get("allowed_updates", [])) == set(allowed)
                 ):
@@ -399,7 +450,7 @@ class Engine(Queue):
         reply = self.call(item, method, payload)
         if method == "setWebhook" and reply.kind == "ok":
             self.db.runtime.update_one(
-                {"_id": "webhook"}, {"$set": {"url": desired}}, upsert=True
+                {"_id": "webhook"}, {"$set": {"fingerprint": fingerprint}}, upsert=True
             )
             log.info("webhook configured")
         self.patch(

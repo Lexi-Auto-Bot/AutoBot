@@ -287,3 +287,182 @@ class Integration(unittest.TestCase):
         self.step("join")
         self.step("join")
         self.assertEqual(self.job(2)["approval_reason"], "membership_confirmed")
+
+    def test_uncertain_and_blocked_recipients(self):
+        self.msg(1, "/broadcast")
+        self.db.users.insert_many(
+            [{"_id": i, "created_at": utc(self.fake.now)} for i in (1, 2)]
+        )
+        self.msg(2, "news")
+        self.step("bulk")
+        self.fake.script.extend(
+            [
+                ("copyMessage", Outcome("unknown", reason="read_timeout")),
+                ("copyMessage", Outcome("permanent", reason="blocked")),
+            ]
+        )
+        for _ in range(4):
+            self.step("bulk")
+        task = self.job("b2")
+        self.assertEqual(
+            [task[k] for k in ("sent", "failed", "unresolved", "pending")], [1, 1, 1, 0]
+        )
+        self.assertNotIn("expires", task)
+        self.assertIn("Unresolved:", self.calls[-1][1]["text"])
+        self.assertEqual(self.db.pages.find_one()["unknown"], [1])
+        self.assertEqual(sorted(self.db.users.distinct("_id")), [1, 42])
+
+    def test_cancel_in_flight_and_join_isolated(self):
+        from threading import Event
+
+        started = Event()
+        finish = Event()
+
+        def block_copy(method, payload):
+            if method == "copyMessage":
+                started.set()
+                self.assertTrue(finish.wait(20))
+            return self.fake(method, payload)
+
+        self.bot.send = block_copy
+        self.msg(1, "/broadcast")
+        self.db.users.insert_one({"_id": 1, "created_at": utc(self.fake.now)})
+        self.msg(2, "test")
+        self.step("bulk")
+        with ThreadPoolExecutor(1) as pool:
+            task = pool.submit(self.step, "bulk")
+            try:
+                self.assertTrue(started.wait(10))
+                self.bot.accept(join(3))
+                self.step("join")
+                self.assertTrue(self.job(3)["approved"])
+                self.msg(4, "/cancel")
+            finally:
+                finish.set()
+            task.result()
+        self.step("bulk")
+        self.restart()
+        self.assertFalse(self.step("bulk"))
+        self.assertEqual((self.job("b2")["sent"], self.job("b2")["pending"]), (1, 1))
+        self.assertEqual(sum(m == "copyMessage" for m, p in self.calls), 1)
+
+    def test_flood_then_network_then_success(self):
+        self.fake.flood("sendMessage", 300)
+        self.msg(1, "/start", 10)
+        self.bot.accept(join(2))
+        self.step("join")
+        self.assertEqual(len(self.calls), 1)
+        self.restart()
+        self.fake.script.append(
+            ("sendMessage", Outcome("retry", reason="connect_timeout"))
+        )
+        self.step("user", 300)
+        self.assertEqual(self.job(1)["attempt"], 1)
+        self.step("join")
+        self.step("user")
+        self.assertEqual(self.job(1)["outcome"], "ok")
+        self.assertEqual(self.db.stats.find_one()["starts"], 1)
+        self.assertEqual(
+            [p for m, p in self.calls if m == "sendMessage"], [self.calls[0][1]] * 3
+        )
+
+    def test_late_admin_input_and_user_retention_index(self):
+        self.msg(12, "/setstart")
+        self.msg(14, "/cancel")
+        self.assertEqual(self.msg(13, "late")["outcome"], "stale")
+        self.assertEqual(self.db.settings.count_documents({}), 0)
+        self.assertEqual(
+            self.db.users.index_information()["user_id_retention_365d"][
+                "expireAfterSeconds"
+            ],
+            YEAR,
+        )
+
+    def test_snapshot_10000_and_indexes(self):
+        self.msg(1, "/broadcast")
+        self.db.users.insert_many(
+            [
+                {"_id": i, "created_at": utc(self.fake.now)}
+                for i in range(1, 10001)
+                if i != 42
+            ]
+        )
+        self.msg(2, "large")
+        self.assertEqual(self.job("b2")["total"], 10000)
+        cursor = self.db.pages.find({"task": "b2"}).sort("part", 1)
+        last = 0
+        for page in cursor:
+            self.assertLessEqual(len(page["ids"]), 256)
+            for uid in page["ids"]:
+                self.assertEqual(last + 1, uid)
+                last = uid
+        self.assertEqual(last, 10000)
+        plans = [
+            self.db.users.find({}, {"_id": 1}).sort("_id", 1),
+            self.db.jobs.find(
+                {"lane": "bulk", "status": "pending", "due": {"$lte": self.fake.now}}
+            ).sort([("due", 1), ("_id", 1)]),
+            self.db.pages.find({"task": "b2", "part": 0}),
+        ]
+        for plan in plans:
+            stats = plan.explain()["executionStats"]
+            self.assertIn("IXSCAN", str(stats))
+            print(
+                f"index returned={stats['nReturned']} keys={stats['totalKeysExamined']} docs={stats['totalDocsExamined']}"
+            )
+
+    def test_obsolete_action_and_expired_contact(self):
+        self.msg(1, "/stats")
+        while self.step("maintenance"):
+            pass
+        self.assertFalse(any(m == "sendChatAction" for m, p in self.calls))
+        self.msg(2, "/joinmessage")
+        self.msg(3, "hello")
+        self.fake.now += 310
+        self.bot.accept(join(4))
+        self.step("join")
+        self.step("join")
+        self.assertEqual(self.calls[-2][0], "approveChatJoinRequest")
+        self.assertEqual(self.calls[-1][1]["chat_id"], 51)
+
+    def test_withdrawn_and_missing_permissions(self):
+        self.bot.accept(join(1))
+        self.fake.script.extend(
+            [
+                (
+                    "approveChatJoinRequest",
+                    {
+                        "ok": False,
+                        "error_code": 400,
+                        "description": "Bad Request: HIDE_REQUESTER_MISSING",
+                    },
+                ),
+                ("getChatMember", Outcome("ok", {"status": "left"})),
+            ]
+        )
+        self.step("join")
+        self.step("join")
+        self.assertFalse(self.job(1)["approved"])
+        self.bot.accept(join(2))
+        self.fake.script.append(
+            (
+                "approveChatJoinRequest",
+                {"ok": False, "error_code": 403, "description": "not enough rights"},
+            )
+        )
+        self.step("join")
+        self.assertEqual(self.job(2)["approval_reason"], "permission")
+        self.assertEqual(self.db.stats.find_one()["failed"], 2)
+        self.assertFalse(self.step("join"))
+
+    def test_copy_falls_back_only_after_confirmed_loss(self):
+        self.msg(1, "/setstart")
+        self.msg(2, "A&B", entities=[{"type": "bold", "offset": 0, "length": 3}])
+        self.fake.script.append(
+            ("copyMessage", Outcome("permanent", reason="source_missing"))
+        )
+        self.msg(3, "/start", 33)
+        self.step("user")
+        self.assertEqual(self.calls[-1][1]["text"], "A&B")
+        self.assertEqual(self.calls[-1][1]["entities"][0]["type"], "bold")
+        self.assertEqual(self.job(3)["outcome"], "ok")
