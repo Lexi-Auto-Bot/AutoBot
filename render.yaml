@@ -4,7 +4,7 @@ services:
     runtime: python
     plan: free
     branch: main
-    buildCommand: pip install -r requirements.txt
-    startCommand: python main.py
+    buildCommand: pip install --only-binary=:all: -r requirements.txt && pip check
+    startCommand: gunicorn -c gunicorn.conf.py bot:app
     healthCheckPath: /health
     autoDeploy: true

@@ -1,7 +1,19 @@
-"""Render entry point for JoinBot."""
-from bot import app, start_bot
+"""Original Render command and local entry point both use Gunicorn."""
+
 import os
+import sys
+
+
+def serve():
+    os.execv(
+        sys.executable,
+        [sys.executable, "-m", "gunicorn", "--config", "gunicorn.conf.py", "bot:app"],
+    )
+
 
 if __name__ == "__main__":
-    start_bot()
-    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "10000")), threaded=True)
+    serve()
+else:
+    from bot import app, start_bot
+
+    __all__ = ["app", "start_bot"]
