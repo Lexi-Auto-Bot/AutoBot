@@ -109,7 +109,9 @@ def run(old):
                         bot.accept(
                             {"update_id": mid, "message": message(text, 42, mid)}
                         )
-                        bot.step("admin")
+                        while not db.jobs.find_one({"_id": mid, "status": "done"}):
+                            if not bot.step("admin"):
+                                time.sleep(0.02)
                     while not db.jobs.find_one({"_id": "b502", "status": "done"}):
                         if not bot.step("bulk"):
                             time.sleep(0.002)

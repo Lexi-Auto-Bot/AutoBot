@@ -1,8 +1,8 @@
 """MongoDB inbox, fenced job claims and shared retry scheduling."""
 
-from datetime import UTC, datetime, timedelta
 import logging
 import time
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from pymongo import ReturnDocument
