@@ -9,7 +9,7 @@ from pymongo import MongoClient
 from pymongo.errors import AutoReconnect
 
 from engine import Engine
-from storage import LEASE, utc, YEAR
+from storage import LEASE, YEAR, utc
 from telegram import Outcome
 from tests.local import URI
 from tests.test_original import message

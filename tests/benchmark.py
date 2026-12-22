@@ -1,6 +1,7 @@
 """Microbenchmark with real, ephemeral MongoDB and synthetic Telegram replies."""
 
 import json
+import math
 import os
 import resource
 import statistics
@@ -8,9 +9,11 @@ import sys
 import time
 from collections import Counter
 from datetime import UTC, datetime
+from pathlib import Path
 from uuid import uuid4
 
 from pymongo import MongoClient, monitoring
+
 from tests.local import URI
 from tests.test_original import message, original
 
@@ -26,6 +29,15 @@ class Monitor(monitoring.CommandListener):
         self.times.append(event.duration_micros / 1000)
 
     failed = succeeded
+
+
+def peak():
+    line = next(
+        line
+        for line in Path("/proc/self/status").read_text().splitlines()
+        if line.startswith("VmHWM:")
+    )
+    return max(int(line.split()[1]), resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
 
 
 def rss():
@@ -53,9 +65,27 @@ def run(old):
             else {"message_id": serial},
         }
 
+    def drain(lane):
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            row = bot.step(lane)
+            if row and row["status"] == "done":
+                return row
+            if not row:
+                time.sleep(0.02)
+            elif row.get("due"):
+                time.sleep(max(0, min(1, row["due"] - time.time())))
+        raise TimeoutError(lane)
+
     with MongoClient(URI, event_listeners=[listener]) as client:
         client.admin.command("ping")
         db = client["bench_" + uuid4().hex]
+        # Warm imports on each side, then time app initialization and index checks.
+        if old:
+            warm = original()
+            warm.http.close()
+        else:
+            from engine import Engine
         t = time.perf_counter()
         if old:
             bot = original()
@@ -67,8 +97,6 @@ def run(old):
                 "created_at", expireAfterSeconds=31536000, name="user_id_retention_365d"
             )
         else:
-            from engine import Engine
-
             bot = Engine(db, send, {42})
             bot.initialize()
         print(
@@ -109,38 +137,32 @@ def run(old):
                         bot.accept(
                             {"update_id": mid, "message": message(text, 42, mid)}
                         )
-                        while not db.jobs.find_one({"_id": mid, "status": "done"}):
-                            if not bot.step("admin"):
-                                time.sleep(0.02)
-                    while not db.jobs.find_one({"_id": "b502", "status": "done"}):
-                        if not bot.step("bulk"):
-                            time.sleep(0.002)
-                    assert db.jobs.find_one({"_id": "b502"})["sent"] == 100
+                        drain("admin")
+                    assert drain("bulk")["sent"] == 100
                 else:
                     lane = bot.accept(update)
-                    while not db.jobs.find_one(
-                        {"_id": update["update_id"], "status": "done"}
-                    ):
-                        if not bot.step(lane):
-                            time.sleep(0.002)
+                    drain(lane)
                 times.append((time.perf_counter() - start) * 1000)
             elapsed = time.process_time() - cpu
             times.sort()
             print(
                 phase,
                 json.dumps(
-                    dict(
-                        ms=[round(times[int(n * p) - 1], 3) for p in (0.5, 0.95, 0.99)]
+                    {
+                        "ms": [
+                            round(times[math.ceil(n * p) - 1], 3)
+                            for p in (0.5, 0.95, 0.99)
+                        ]
                         if n > 1
                         else times,
-                        wall=sum(times) / 1000,
-                        cpu=elapsed,
-                        peak=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
-                        rss=rss(),
-                        mongo=len(listener.times),
-                        db_ms=statistics.mean(listener.times),
-                        api=api,
-                    )
+                        "wall": sum(times) / 1000,
+                        "cpu": elapsed,
+                        "peak": peak(),
+                        "rss": rss(),
+                        "mongo": len(listener.times),
+                        "db_ms": statistics.mean(listener.times),
+                        "api": api,
+                    }
                 ),
                 flush=True,
             )

@@ -99,6 +99,7 @@ class Queue:
         self.clock = clock
         self.started = clock()
         self.gate = Limiter(clock)
+        self.realtime = clock is time.time
         self.wake = lambda lane: None
         self.enabled = lambda: True
 
@@ -168,7 +169,18 @@ class Queue:
             "status": "pending",
             **(guard or {}),
         }
-        if not self.db.jobs.update_one(
+        if item["lane"] == "bulk" and "offset" in values:
+            row = self.db.jobs.find_one_and_update(
+                query,
+                {"$set": values},
+                projection={"cancel": 1},
+                session=session,
+                return_document=ReturnDocument.AFTER,
+            )
+            if row is None:
+                raise Deferred()
+            values["cancel"] = row["cancel"]
+        elif not self.db.jobs.update_one(
             query, {"$set": values}, session=session
         ).matched_count:
             raise Deferred()
@@ -192,6 +204,15 @@ class Queue:
         if not self.enabled():
             self.park(item, self.clock())
         due = self.gate.reserve(method, payload.get("chat_id"))
+        if (
+            due
+            and self.realtime
+            and self.gate.until <= self.clock()
+            and due - self.clock() <= 0.041
+        ):
+            # A single short pacing slot costs less than a release, re-claim and page read.
+            time.sleep(max(0, due - self.clock()))
+            due = self.gate.reserve(method, payload.get("chat_id"))
         if due:
             self.park(item, due)
         sensitive = sending(method) or method == "approveChatJoinRequest"
@@ -202,6 +223,8 @@ class Queue:
                 else None
             )
             self.patch(item, guard=guard, flight=method, due=self.clock() + LEASE)
+        if not self.enabled() or self.gate.until > self.clock():
+            self.park(item, max(self.clock(), self.gate.until))
         reply = self.send(method, payload)
         if isinstance(reply, dict):
             reply = classify(method, reply)

@@ -79,16 +79,17 @@ def reconcile(q, item, uid, result):
                 )
             else:
                 q.db.users.delete_one({"_id": uid}, session=s)
-            q.patch(item, s, **values)
+            return q.patch(item, s, **values)
 
-        q.transaction(save)
-        item.update(values)
+        item.update(q.transaction(save))
     else:
         q.patch(item, **values)
 
 
 def deliver(q, item):
     owner = item["owner"]
+    if owner not in q.admins and not item["cancel"]:
+        q.patch(item, cancel=True)
     if item["stage"] == "new":
         if item.get("cancel") and not item.get("flight"):
             q.patch(item, stage="copy")
@@ -136,8 +137,6 @@ def deliver(q, item):
                 payload["reply_markup"] = item["markup"]
             reply = q.call(item, "copyMessage", payload)
             reconcile(q, item, uid, reply)
-            if q.db.jobs.find_one({"_id": item["_id"], "cancel": True}, {"_id": 1}):
-                item["cancel"] = True
         if item["pending"] and not item["cancel"]:
             q.park(item, q.clock())
 

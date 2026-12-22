@@ -1,7 +1,8 @@
 import unittest
-from messages import MEDIA, content, saved_record, welcome, menu, italic, render
+
+from messages import MEDIA, content, italic, menu, render, saved_record, welcome
+from telegram import Limiter, classify
 from tests.test_original import message
-from telegram import classify, Limiter
 
 
 class Messages(unittest.TestCase):

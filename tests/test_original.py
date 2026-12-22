@@ -17,7 +17,7 @@ def original():
         {"MONGODB_URI": "", "BOT_TOKEN": "fake", "ADMIN_IDS": "42"},
         clear=True,
     ):
-        exec(compile(source, "original/bot.py", "exec"), old.__dict__)
+        exec(compile(source, "original/bot.py", "exec"), old.__dict__)  # noqa: S102 - fixed baseline SHA
     old.start_chat_action = Mock()
     old.tg = Mock(return_value={"ok": True, "result": {"message_id": 90}})
     return old
@@ -43,7 +43,16 @@ class Original(unittest.TestCase):
         b.start_bot()
         self.assertEqual(
             [c["command"] for c in b.tg.call_args_list[1].args[1]["commands"]],
-            "start setstart default joinmessage empty broadcast stats cancel".split(),
+            [
+                "start",
+                "setstart",
+                "default",
+                "joinmessage",
+                "empty",
+                "broadcast",
+                "stats",
+                "cancel",
+            ],
         )
         b.handle_message(message(uid=23))
         self.assertIn(

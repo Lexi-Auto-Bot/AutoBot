@@ -47,7 +47,7 @@ class Engine(Queue):
                 (time.monotonic() - started) * 1000,
                 self.clock() - item["accepted"],
             )
-        return True
+        return item
 
     def prepare(self, item, s):
         db = self.db
@@ -61,7 +61,7 @@ class Engine(Queue):
         cmd = command_of(msg)
         if not admin and cmd != "start":
             return self.patch(item, s, **finish(now))
-        flow = db.flows.find_one({"_id": uid}, session=s) or {}
+        flow = (db.flows.find_one({"_id": uid}, session=s) or {}) if admin else {}
         if mid <= flow.get("last", 0):
             return self.patch(item, s, **finish(now, "stale"))
         mode = flow.get("mode") if item["accepted"] < flow.get("until", 0) else None
@@ -239,14 +239,18 @@ class Engine(Queue):
                         ),
                         session=s,
                     )
-            self.patch(item, s, **finish(self.clock(), reply.kind, reason=reply.reason))
+            return self.patch(
+                item, s, **finish(self.clock(), reply.kind, reason=reply.reason)
+            )
 
-        self.transaction(complete)
+        item.update(self.transaction(complete))
         self.wake("maintenance")
 
     def saved(self, item, target, user, chat):
         record = item["record"]
         template = record.get("text") or record.get("caption") or ""
+        if item.get("flight"):
+            return self.call(item, item["flight"], {})
         if "{bot_mention}" in template and not self.metadata:
             reply = self.call(item, "getMe", {})
             if reply.kind != "ok":
@@ -358,7 +362,46 @@ class Engine(Queue):
     def maintenance(self, item):
         method = item["method"]
         payload = item["payload"]
+        if method in ("getWebhookInfo", "setWebhook"):
+            cfg = self.config
+            desired = cfg.public_url + cfg.path
+            allowed = ["message", "chat_join_request"]
+            if method == "getWebhookInfo":
+                info = self.call(item, method, {})
+                marker = self.db.runtime.find_one({"_id": "webhook"})
+                if info.kind != "ok":
+                    self.patch(
+                        item, **finish(self.clock(), info.kind, reason=info.reason)
+                    )
+                    return
+                if (
+                    marker
+                    and marker.get("url") == desired
+                    and info.value.get("url") == desired
+                    and set(info.value.get("allowed_updates", [])) == set(allowed)
+                ):
+                    self.patch(item, **finish(self.clock()))
+                    return
+                self.patch(item, method="setWebhook")
+                method = "setWebhook"
+            payload = {
+                "url": desired,
+                "secret_token": cfg.secret,
+                "allowed_updates": allowed,
+                "drop_pending_updates": False,
+                "max_connections": 4,
+            }
+        if method == "setMyCommands":
+            scope = payload.get("scope", {})
+            if scope and scope["chat_id"] not in self.admins:
+                self.patch(item, **finish(self.clock(), "revoked", payload=None))
+                return
         reply = self.call(item, method, payload)
+        if method == "setWebhook" and reply.kind == "ok":
+            self.db.runtime.update_one(
+                {"_id": "webhook"}, {"$set": {"url": desired}}, upsert=True
+            )
+            log.info("webhook configured")
         self.patch(
             item, **finish(self.clock(), reply.kind, payload=None, reason=reply.reason)
         )
