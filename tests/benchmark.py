@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+from bson import encode
 from pymongo import MongoClient, monitoring
 
 from tests.local import URI
@@ -21,14 +22,19 @@ from tests.test_original import message, original
 class Monitor(monitoring.CommandListener):
     def __init__(self):
         self.times = []
+        self.request_bytes = 0
+        self.response_bytes = 0
 
     def started(self, event):
-        pass
+        # Encoded documents only, excluding wire headers, TLS and compression.
+        self.request_bytes += len(encode(event.command))
 
     def succeeded(self, event):
         self.times.append(event.duration_micros / 1000)
+        self.response_bytes += len(encode(event.reply))
 
-    failed = succeeded
+    def failed(self, event):
+        self.times.append(event.duration_micros / 1000)
 
 
 def peak():
@@ -54,12 +60,14 @@ def run(old):
     listener = Monitor()
     api = Counter()
     serial = 0
+    request_bytes = 0
     completed = []
     accepted = []
     start = 0
 
     def send(method, payload, **kw):
-        nonlocal serial
+        nonlocal serial, request_bytes
+        request_bytes += len(json.dumps(payload).encode())
         serial += 1
         api[method] += 1
         time.sleep(0.003)
@@ -121,6 +129,7 @@ def run(old):
         )
         for phase, n in (("start", 100), ("join", 100), ("broadcast", 1)):
             api.clear()
+            request_bytes = listener.request_bytes = listener.response_bytes = 0
             accepted.clear()
             completed.clear()
             listener.times.clear()
@@ -192,6 +201,9 @@ def run(old):
                         "mongo": len(listener.times),
                         "db_ms": statistics.mean(listener.times),
                         "api": api,
+                        "telegram_request_json_bytes": request_bytes,
+                        "mongo_request_bson_bytes": listener.request_bytes,
+                        "mongo_response_bson_bytes": listener.response_bytes,
                     }
                 ),
                 flush=True,

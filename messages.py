@@ -42,23 +42,19 @@ def italic(body):
     )
 
 
-def card(title, body, icon="✦", success=False):
-    heading = f"{'✨' if success else icon} <b>AUTOBOT  /  {title.upper()}</b>"
-    return (
-        f"{heading}\n<i>━━━━━━━━━━━━━━━━━━━━</i>\n\n{italic(body)}\n\n"
-        "<i>━━━━━━━━━━━━━━━━━━━━</i>\n<i>⚡ Smart • Fast • Reliable</i>"
-    )
+def card(title, body, *, success=False):
+    """Only for bot-authored prompts. Never restyle an owner's content."""
+    heading = ("✨ " if success else "") + title.upper()
+    return italic(f"<b><u>{heading}</u></b>\n\n{body}")
 
 
 def welcome(user):
     name = html.escape(full_name(user))
     return card(
         "Welcome",
-        f'Hey <a href="tg://user?id={user["id"]}">{name}</a> 👋\n\n'
-        "I automatically approve channel join requests.\n\n"
-        "➜ Add me as a channel admin\n➜ Grant permission to invite users\n"
-        "➜ I'll handle incoming join requests for you.",
-        "🤖",
+        f'Hello, <a href="tg://user?id={user["id"]}">{name}</a>.\n\n'
+        "I approve join requests automatically. Add me as an administrator "
+        "in your channel or group and allow me to invite users.",
     )
 
 
@@ -72,24 +68,23 @@ def full_name(user):
 def prompt(cmd):
     if cmd == "broadcast":
         return card(
-            "Broadcast Studio",
-            "📡 <b>Ready to broadcast</b>\n\nSend your text, photo, video, GIF, document or a message with buttons. I'll copy the original message to saved users.\n\n🛑 Send /cancel anytime to stop setup.",
-            "📣",
+            "Broadcast",
+            "Send a message to deliver it immediately to all saved users. "
+            "You can include media and buttons. Use /cancel to stop.",
         )
-    label = "start message" if cmd == "setstart" else "join message"
+    label = "welcome message" if cmd == "setstart" else "join message"
     return card(
-        "Message Setup",
-        f"📝 Send your {label} now.\n\nText and supported media are accepted.\nUse /cancel to leave without saving.",
-        "⚙️",
+        "Message setup",
+        f"Send the text or media for your {label}. Use /cancel to exit without saving.",
     )
 
 
-def analytics(stats, users_count, uptime):
+def analytics(stats, users_count, uptime, last_report=None):
     days, rem = divmod(max(0, int(uptime)), 86400)
     hours, rem = divmod(rem, 3600)
     minutes = rem // 60
     return card(
-        "Live Analytics",
+        "Bot statistics",
         "🧩 <b>SYSTEM</b>\n"
         f"🗄️ Database: <b>🟢 Connected</b>\n"
         f"👥 Saved users: <b>{users_count:,}</b>\n"
@@ -102,25 +97,35 @@ def analytics(stats, users_count, uptime):
         f"✉️ Starts: <b>{stats.get('starts', 0):,}</b>\n"
         f"📣 Broadcasts: <b>{stats.get('broadcasts', 0):,}</b>\n"
         f"📤 Delivered: <b>{stats.get('broadcast_delivered', 0):,}</b>\n"
-        f"📭 Failed deliveries: <b>{stats.get('broadcast_failed', 0):,}</b>",
-        "📊",
+        f"📭 Failed deliveries: <b>{stats.get('broadcast_failed', 0):,}</b>"
+        + (
+            "\n\n<b>LAST BROADCAST</b>\n" + report_body(last_report)
+            if last_report
+            else ""
+        ),
     )
 
 
-def report(task):
+def report_body(task):
     sent, failed, unknown = (task[k] for k in ("sent", "failed", "unresolved"))
-    body = f"🟢 <b>Delivered:</b> {sent:,}\n🔴 <b>Failed:</b> {failed:,}"
+    total = sent + failed + unknown + task["pending"]
+    body = f"<b>Recipients:</b> {total:,}\n🟢 <b>Delivered:</b> {sent:,}\n🔴 <b>Failed:</b> {failed:,}"
     if unknown:
         body += f"\n⚠️ <b>Unresolved:</b> {unknown:,}"
     if task["pending"]:
         label = "Cancelled" if task.get("cancel") else "Pending"
         body += f"\n⏳ <b>{label}:</b> {task['pending']:,}"
     body += f"\n\n📊 <b>Attempted:</b> {sent + failed + unknown:,}"
+    return body
+
+
+def report(task):
     return card(
-        "Broadcast Report",
-        body,
-        "📣",
-        success=not (unknown or failed or task.get("cancel")),
+        "Broadcast report",
+        report_body(task),
+        success=not any(
+            task.get(k) for k in ("unresolved", "failed", "cancel", "pending")
+        ),
     )
 
 
@@ -230,7 +235,7 @@ def render(template, entities, user, chat, bot):
     } if links else {}
 
 
-def content(record, destination, user, chat, bot, fallback=False):
+def content(record, destination, user, chat, bot, fallback=False, *, literal=False):
     kind = record.get("kind", "text")
     template = record.get("text" if kind == "text" else "caption") or ""
     payload = {"chat_id": destination}
@@ -249,13 +254,14 @@ def content(record, destination, user, chat, bot, fallback=False):
         )
     field = "text" if kind == "text" else "caption"
     if template:
-        body, formatting = render(
-            template,
-            record.get("entities" if kind == "text" else "caption_entities") or [],
-            user,
-            chat,
-            bot,
+        entities = (
+            record.get("entities" if kind == "text" else "caption_entities") or []
         )
+        if literal:
+            # A broadcast is a verbatim copy, even if it mentions template syntax.
+            body, formatting = template, {"entities": entities} if entities else {}
+        else:
+            body, formatting = render(template, entities, user, chat, bot)
         if field == "caption" and "entities" in formatting:
             formatting["caption_entities"] = formatting.pop("entities")
         payload.update({field: body}, **formatting)

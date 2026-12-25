@@ -466,3 +466,243 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.calls[-1][1]["text"], "A&B")
         self.assertEqual(self.calls[-1][1]["entities"][0]["type"], "bold")
         self.assertEqual(self.job(3)["outcome"], "ok")
+
+    def test_prompt_style_and_page_scoped_input(self):
+        for mid, body in enumerate(
+            (
+                "/broadcast",
+                "/stats",
+                "must stay private",
+                "/setstart",
+                "/start",
+                "must not be saved",
+                "/joinmessage",
+                "/other",
+                "welcome",
+                "/default",
+                "/empty",
+                "/broadcast",
+                "/cancel",
+                "/cancel",
+            ),
+            1,
+        ):
+            self.msg(mid, body)
+        self.assertIsNone(self.job("b3"))
+        self.assertIsNone(self.db.settings.find_one())
+        self.assertEqual(self.job("d8")["payload"]["message_ids"], [8, 1005])
+        self.assertEqual(len(self.calls), 12)
+        for i, (method, payload) in enumerate(self.calls):
+            self.assertEqual(method, "sendMessage")
+            self.assertEqual(payload["parse_mode"], "HTML")
+            self.assertNotIn("reply_markup", payload)
+            text = payload["text"]
+            self.assertRegex(text, r"^<i><b><u>[^<]+</u></b>\n\n\S")
+            self.assertTrue(text.endswith("</i>"))
+            heading = text.removeprefix("<i><b><u>").split("</u>")[0]
+            self.assertEqual(heading, heading.upper())
+            self.assertEqual("✨" in text, i in (6, 7, 8, 10))
+
+    def test_cleanup_only_after_fresh_success_and_retry_deletion(self):
+        self.msg(1, "/start")
+        self.step("maintenance")
+        self.fake.flood("sendMessage", 30)
+        self.msg(2, "/broadcast")
+        self.assertIsNone(self.job("d2"))
+        self.assertEqual(self.db.flows.find_one()["reply_id"], 1001)
+        self.restart()
+        self.step("admin", 30)
+        self.assertEqual(self.job("d2")["payload"]["message_ids"], [2, 1001])
+        self.fake.flood("deleteMessages", 123456)
+        self.step("maintenance")
+        self.restart()
+        self.assertFalse(self.step("maintenance", 123455))
+        self.assertTrue(self.step("maintenance", 1))
+        self.assertEqual(self.calls[-1], self.calls[-2])
+        self.assertEqual(self.job("d2")["outcome"], "ok")
+
+    def test_unknown_setup_never_arms_broadcast(self):
+        self.msg(1, "/start")
+        self.fake.script.append(
+            ("sendMessage", Outcome("unknown", reason="read_timeout"))
+        )
+        self.msg(2, "/broadcast")
+        self.restart()
+        self.msg(3, "private")
+        self.assertEqual(self.job(2)["review"]["message_id"], 2)
+        self.assertIsNone(self.job(2)["update"])
+        self.assertIsNone(self.job("b3"))
+        self.assertIsNone(self.job("d2"))
+        self.assertEqual(self.db.flows.find_one()["reply_id"], 1001)
+
+    def test_revoked_owner_during_flood(self):
+        self.msg(1, "/broadcast")
+        self.msg(2, "private")
+        self.step("bulk")
+        self.fake.flood("sendMessage", 60)
+        self.msg(3, "/stats")
+        self.bot = Engine(self.db, self.fake, set(), lambda: self.fake.now)
+        self.bot.restore_limit()
+        self.step("admin", 60)
+        self.step("bulk")
+        self.assertEqual(self.job(3)["outcome"], "revoked")
+        self.assertEqual(self.job("b2")["report_outcome"], "revoked")
+        self.assertEqual(self.job("b2")["sent"], 0)
+        self.assertEqual(len(self.calls), 3)
+
+    def test_broadcast_report_stays_on_its_page(self):
+        self.msg(1, "/broadcast")
+        self.msg(2, "news")
+        self.step("bulk")
+        self.assertEqual(self.db.flows.find_one()["reply_id"], 1002)
+        self.msg(3, "/start")
+        self.assertEqual(self.job("d3")["payload"]["message_ids"], [3, 1002])
+        self.step("bulk")
+        self.assertEqual(self.job("b2")["report_outcome"], "superseded")
+        self.assertEqual(self.db.flows.find_one()["reply_id"], 1003)
+        self.assertFalse(any(m == "editMessageText" for m, _ in self.calls))
+        self.msg(4, "/stats")
+        self.assertIn("LAST BROADCAST", self.calls[-1][1]["text"])
+        self.assertIn("Recipients:</b> 1", self.calls[-1][1]["text"])
+        self.assertIn("Delivered:</b> 1", self.calls[-1][1]["text"])
+
+    def test_missing_status_replaced_and_tracked(self):
+        self.msg(1, "/broadcast")
+        self.msg(2, "news")
+        self.step("bulk")
+        self.step("bulk")
+        self.fake.script.append(
+            ("editMessageText", Outcome("permanent", reason="edit_missing"))
+        )
+        self.step("bulk")
+        self.restart()
+        self.step("bulk")
+        self.assertEqual(self.db.flows.find_one()["reply_id"], 1005)
+        self.msg(3, "/start")
+        self.assertEqual(self.job("d3")["payload"]["message_ids"], [3, 1005])
+        self.assertEqual(sum(m == "copyMessage" for m, _ in self.calls), 1)
+
+    def test_broadcast_file_fallback_repeated_flood_and_restart(self):
+        self.msg(1, "/broadcast")
+        self.db.users.insert_many([{"_id": 1}, {"_id": 2}])
+        fields = {
+            "photo": [{"file_id": "thumb"}, {"file_id": "original"}],
+            "caption": "🍒 {mention}",
+            "caption_entities": [{"type": "bold", "offset": 3, "length": 9}],
+            "has_media_spoiler": True,
+            "show_caption_above_media": True,
+            "reply_markup": {
+                "inline_keyboard": [
+                    [{"text": "My Link ✚", "url": "https://example.com"}]
+                ]
+            },
+        }
+        self.msg(2, "", **fields)
+        self.step("bulk")
+        self.step("bulk")
+        self.fake.script.append(
+            ("copyMessage", Outcome("permanent", reason="source_missing"))
+        )
+        self.step("bulk")
+        self.assertEqual(self.job("b2")["offset"], 1)
+        self.fake.flood("sendPhoto", 30)
+        self.fake.flood("sendPhoto", 90)
+        self.step("bulk")
+        for wait in (30, 90):
+            self.restart()
+            self.assertFalse(self.step("bulk", wait - 1))
+            self.assertTrue(self.step("bulk", 1))
+        self.step("bulk")
+        self.step("bulk")
+        photos = [p for m, p in self.calls if m == "sendPhoto"]
+        self.assertEqual([p["chat_id"] for p in photos], [2, 2, 2, 42])
+        self.assertEqual(
+            [p["chat_id"] for m, p in self.calls if m == "copyMessage"], [1, 2]
+        )
+        for photo in photos:
+            self.assertEqual(photo["photo"], "original")
+            self.assertTrue(photo["has_spoiler"])
+            for key in (
+                "caption",
+                "caption_entities",
+                "reply_markup",
+                "show_caption_above_media",
+            ):
+                self.assertEqual(photo[key], fields[key])
+        self.assertEqual(self.job("b2")["sent"], 3)
+        self.assertIsNone(self.job("b2")["record"])
+
+    def test_bot_identity_survives_wait_without_repeat_lookup(self):
+        self.msg(1, "/setstart")
+        self.msg(2, "Hello {bot_mention}")
+        self.fake.script.append(
+            ("getMe", Outcome("ok", {"first_name": "A", "username": "B"}))
+        )
+        self.msg(3, "/start", 88)
+        self.fake.flood("sendMessage", 10)
+        self.step("user")
+        self.restart()
+        self.step("user", 10)
+        self.assertEqual(self.calls[-1], self.calls[-2])
+        self.assertEqual(sum(m == "getMe" for m, _ in self.calls), 1)
+        self.assertEqual(self.job(3)["outcome"], "ok")
+
+    def test_uncertain_approval_needs_evidence_before_retry(self):
+        self.bot.accept(join())
+        self.fake.script.extend(
+            [
+                ("approveChatJoinRequest", Outcome("retry", reason="read_timeout")),
+                ("getChatMember", Outcome("permanent", reason="permission")),
+            ]
+        )
+        self.step("join")
+        self.step("join")
+        self.restart()
+        self.assertFalse(self.step("join", LEASE + 1))
+        self.assertEqual(self.job(1)["outcome"], "unknown")
+        self.assertEqual(self.job(1)["review"]["user_id"], 51)
+        self.assertNotIn("expires", self.job(1))
+        self.assertEqual(len(self.calls), 2)
+
+    def test_cancel_fallback_during_flood_with_concurrent_recovery(self):
+        self.msg(1, "/broadcast")
+        self.msg(2, "", video={"file_id": "video1"})
+        self.step("bulk")
+        self.fake.script.append(
+            ("copyMessage", Outcome("permanent", reason="source_missing"))
+        )
+        self.step("bulk")
+        self.fake.flood("sendVideo", 30)
+        self.step("bulk")
+        self.msg(3, "/cancel")
+        self.restart()
+        self.fake.now += 30
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(self.bot.step, ["bulk"] * 4))
+        self.step("admin")
+        self.restart()
+        self.assertFalse(self.step("bulk", LEASE + 1))
+        self.assertEqual(sum(m == "sendVideo" for m, _ in self.calls), 1)
+        self.assertEqual(self.job("b2")["sent"], 0)
+        self.assertTrue(self.job("b2")["cancel"])
+        self.assertEqual(self.job("b2")["status"], "done")
+
+    def test_concurrent_retry_resumes_only_the_throttled_recipient(self):
+        self.msg(1, "/broadcast")
+        self.db.users.insert_many([{"_id": 1}, {"_id": 2}])
+        self.msg(2, "news")
+        self.step("bulk")
+        self.step("bulk")
+        self.fake.flood("copyMessage", 60)
+        self.step("bulk")
+        self.restart()
+        self.fake.now += 60
+        with ThreadPoolExecutor(6) as pool:
+            list(pool.map(self.bot.step, ["bulk"] * 6))
+        self.step("bulk")
+        self.step("bulk")
+        self.assertEqual(
+            [p["chat_id"] for m, p in self.calls if m == "copyMessage"], [1, 2, 2, 42]
+        )
+        self.assertEqual(self.job("b2")["sent"], 3)
+        self.assertEqual(self.job("b2")["status"], "done")

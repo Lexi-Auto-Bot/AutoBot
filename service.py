@@ -158,13 +158,19 @@ class Service:
                 event.wait(15)
                 continue
             try:
+                # Leave queued items untouched during a shared cooldown. Owners can
+                # still commit cancellation immediately, even when replies must wait.
+                remaining = self.engine.gate.until - time.time()
+                if lane != "admin" and remaining > 0:
+                    event.wait(min(remaining, threading.TIMEOUT_MAX))
+                    continue
                 if self.engine.step(lane):
                     delay = 1
                     continue
                 row = self.engine.db.jobs.find_one(
                     {"lane": lane, "status": "pending"}, {"due": 1}, sort=[("due", 1)]
                 )
-                timeout = max(0.005, row["due"] - time.time()) if row else 60
+                timeout = max(0, row["due"] - time.time()) if row else 60
                 event.wait(min(timeout, 60))
             except Exception as exc:  # noqa: BLE001 - isolate workers and redact exception text
                 log.error("worker retry lane=%s type=%s", lane, type(exc).__name__)

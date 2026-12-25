@@ -171,13 +171,26 @@ class Queue:
         )
 
     def patch(self, item, session=None, guard=None, **values):
+        if values.get("outcome") == "unknown" and item.get("update"):
+            # Keep only identifiers for private reconciliation, never the message body.
+            update = item["update"]
+            data = update.get("message") or update["chat_join_request"]
+            values["review"] = {
+                "stage": item["stage"],
+                "chat_id": data["chat"]["id"],
+                "user_id": data["from"]["id"],
+                "message_id": data.get("message_id"),
+                "source": (item.get("record") or {}).get("source_message_id"),
+            }
         query = {
             "_id": item["_id"],
             "claim": item["claim"],
             "status": "pending",
             **(guard or {}),
         }
-        if item["lane"] == "bulk" and "offset" in values:
+        if item["lane"] == "bulk" and (
+            "offset" in values or values.get("stage") == "copy"
+        ):
             row = self.db.jobs.find_one_and_update(
                 query,
                 {"$set": values},
@@ -227,7 +240,7 @@ class Queue:
         if sensitive:
             guard = (
                 {"cancel": {"$ne": True}}
-                if item["lane"] == "bulk" and method == "copyMessage"
+                if item["lane"] == "bulk" and item["stage"] != "report"
                 else None
             )
             self.patch(item, guard=guard, flight=method, due=self.clock() + LEASE)
@@ -276,3 +289,46 @@ class Queue:
                 reply.reason,
             )
         return reply
+
+
+def show_reply(
+    db, session, now, key, uid, source, reply_id, *, command=False, replace=None
+):
+    """Publish a confirmed reply and enqueue its cleanup in the same transaction."""
+    flow = (
+        db.flows.find_one({"_id": uid}, {"shown": 1, "reply_id": 1}, session=session)
+        or {}
+    )
+    shown = flow.get("shown", 0)
+    previous = flow.get("reply_id")
+    obsolete = [source] if command else []
+    # An older reply can finish after navigation or after a more recent command.
+    current = source > shown or (source == shown and replace and previous == replace)
+    if current:
+        if previous and previous != replace:
+            obsolete.append(previous)
+        db.flows.update_one(
+            {"_id": uid},
+            {
+                "$set": {
+                    "shown": source,
+                    "reply_id": reply_id,
+                    "expires": utc(now + 7 * 86400),
+                }
+            },
+            upsert=True,
+            session=session,
+        )
+    else:
+        obsolete.append(reply_id)
+    if obsolete:
+        db.jobs.insert_one(
+            job(
+                key,
+                "maintenance",
+                now,
+                method="deleteMessages",
+                payload={"chat_id": uid, "message_ids": list(dict.fromkeys(obsolete))},
+            ),
+            session=session,
+        )

@@ -2,13 +2,13 @@
 
 from itertools import batched
 
-from messages import card, report
-from storage import finish, inc, job
+from messages import card, content, report, saved_record
+from storage import finish, inc, job, show_reply, utc
 
 PAGE = 256
 
 
-def snapshot(db, session, key, message, now, prompt_id=None):
+def snapshot(db, session, key, message, now):
     cursor = (
         db.users.find({}, {"_id": 1}, session=session).sort("_id", 1).batch_size(PAGE)
     )
@@ -19,6 +19,7 @@ def snapshot(db, session, key, message, now, prompt_id=None):
                 {"task": key, "part": part, "ids": list(ids)}, session=session
             )
             total += len(ids)
+    record = saved_record(key, message)
     db.jobs.insert_one(
         job(
             key,
@@ -26,8 +27,8 @@ def snapshot(db, session, key, message, now, prompt_id=None):
             now,
             owner=message["chat"]["id"],
             source=message["message_id"],
-            markup=message.get("reply_markup"),
-            prompt_id=prompt_id,
+            markup=None if record else message.get("reply_markup"),
+            record=record,
             total=total,
             sent=0,
             failed=0,
@@ -103,8 +104,8 @@ def deliver(q, item):
                     "parse_mode": "HTML",
                     "text": card(
                         "Broadcast Started",
-                        "Your message is being delivered to saved users. This may take a little time.",
-                        "🚀",
+                        "Your message is being delivered to saved users. Use /cancel to stop.",
+                        success=True,
                     ),
                 },
             )
@@ -115,26 +116,17 @@ def deliver(q, item):
                 "flight": None,
                 "attempt": 0,
             }
-            if reply.kind == "ok" and item.get("prompt_id"):
+            if reply.kind == "ok":
 
                 def started(s):
-                    q.db.jobs.insert_one(
-                        job(
-                            "prompt-" + item["_id"],
-                            "maintenance",
-                            q.clock(),
-                            method="deleteMessages",
-                            payload={
-                                "chat_id": owner,
-                                "message_ids": [item["prompt_id"]],
-                            },
-                        ),
-                        session=s,
-                    )
-                    q.db.flows.update_one(
-                        {"_id": owner, "reply_id": item["prompt_id"]},
-                        {"$unset": {"reply_id": ""}},
-                        session=s,
+                    show_reply(
+                        q.db,
+                        s,
+                        q.clock(),
+                        "prompt-" + item["_id"],
+                        owner,
+                        item["source"],
+                        values["progress"],
                     )
                     return q.patch(item, s, **values)
 
@@ -155,14 +147,30 @@ def deliver(q, item):
                 )
                 part = index
             uid = page["ids"][slot]
-            payload = {
-                "chat_id": uid,
-                "from_chat_id": owner,
-                "message_id": item["source"],
-            }
-            if item["markup"]:
-                payload["reply_markup"] = item["markup"]
-            reply = q.call(item, "copyMessage", payload)
+            if item.get("fallback"):
+                method, payload = content(
+                    item["record"], uid, {}, {}, {}, fallback=True, literal=True
+                )
+            else:
+                method = "copyMessage"
+                payload = {
+                    "chat_id": uid,
+                    "from_chat_id": owner,
+                    "message_id": item["source"],
+                }
+                markup = (item.get("record") or {}).get("reply_markup") or item.get(
+                    "markup"
+                )
+                if markup:
+                    payload["reply_markup"] = markup
+            reply = q.call(item, method, payload)
+            if (
+                method == "copyMessage"
+                and reply.reason == "source_missing"
+                and item.get("record")
+            ):
+                # Preserve this exact offset. Use the original file ID for all remaining recipients.
+                q.park(item, q.clock(), fallback=True, attempt=0)
             reconcile(q, item, uid, reply)
         if item["pending"] and not item["cancel"]:
             q.park(item, q.clock())
@@ -184,20 +192,70 @@ def deliver(q, item):
                 )
             else:
                 q.db.pages.delete_many({"task": item["_id"]}, session=s)
-            return q.patch(item, s, stage="report", flight=None, attempt=0)
+            summary = {
+                k: item[k]
+                for k in ("sent", "failed", "unresolved", "pending", "cancel")
+            }
+            q.db.flows.update_one(
+                {"_id": owner},
+                {
+                    "$set": {
+                        "last_report": summary,
+                        "expires": utc(q.clock() + 7 * 86400),
+                    }
+                },
+                upsert=True,
+                session=s,
+            )
+            return q.patch(item, s, stage="report", flight=None, attempt=0, record=None)
 
         item.update(q.transaction(complete))
-    payload = {"chat_id": owner, "parse_mode": "HTML", "text": report(item)}
-    if item.get("progress"):
-        payload["message_id"] = item["progress"]
-        reply = q.call(item, "editMessageText", payload)
-        if reply.reason == "edit_missing":
-            q.park(item, q.clock(), progress=None)
+    finish_report(q, item)
+
+
+def finish_report(q, item):
+    owner = item["owner"]
+    flow = q.db.flows.find_one({"_id": owner}, {"shown": 1}) or {}
+    # A successful later command owns the screen. Never recreate a departed page.
+    if not item.get("flight") and (
+        owner not in q.admins or flow.get("shown", 0) > item["source"]
+    ):
+        outcome = "superseded" if owner in q.admins else "revoked"
     else:
-        reply = q.call(item, "sendMessage", payload)
-    result = (
-        "unknown"
-        if item["unresolved"] or item.get("progress_outcome") == "unknown"
-        else reply.kind
+        payload = {"chat_id": owner, "parse_mode": "HTML", "text": report(item)}
+        if item.get("progress"):
+            payload["message_id"] = item["progress"]
+            reply = q.call(item, "editMessageText", payload)
+            if reply.reason == "edit_missing":
+                q.park(item, q.clock(), progress=None, replace=item["progress"])
+        else:
+            reply = q.call(item, "sendMessage", payload)
+            if reply.kind == "ok":
+
+                def publish(s):
+                    show_reply(
+                        q.db,
+                        s,
+                        q.clock(),
+                        "report-" + item["_id"],
+                        owner,
+                        item["source"],
+                        reply.value["message_id"],
+                        replace=item.get("replace"),
+                    )
+                    return q.patch(
+                        item, s, **report_result(item, q.clock(), reply.kind)
+                    )
+
+                item.update(q.transaction(publish))
+                q.wake("maintenance")
+                return
+        outcome = reply.kind
+    q.patch(item, **report_result(item, q.clock(), outcome))
+
+
+def report_result(item, now, outcome):
+    uncertain = item["unresolved"] or item.get("progress_outcome") == "unknown"
+    return finish(
+        now, "unknown" if uncertain else outcome, report_outcome=outcome, markup=None
     )
-    q.patch(item, **finish(q.clock(), result, report_outcome=reply.kind, markup=None))

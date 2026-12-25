@@ -9,11 +9,10 @@ class Messages(unittest.TestCase):
     def test_welcome(self):
         self.assertEqual(
             welcome(message()["from"]),
-            "🤖 <b>AUTOBOT  /  WELCOME</b>\n<i>━━━━━━━━━━━━━━━━━━━━</i>\n\n"
-            '<i>Hey <a href="tg://user?id=42">A&amp;B</a> 👋\n\n'
-            "I automatically approve channel join requests.\n\n➜ Add me as a channel admin\n"
-            "➜ Grant permission to invite users\n➜ I'll handle incoming join requests for you.</i>\n\n"
-            "<i>━━━━━━━━━━━━━━━━━━━━</i>\n<i>⚡ Smart • Fast • Reliable</i>",
+            "<i><b><u>WELCOME</u></b>\n\n"
+            'Hello, <a href="tg://user?id=42">A&amp;B</a>.\n\n'
+            "I approve join requests automatically. Add me as an administrator "
+            "in your channel or group and allow me to invite users.</i>",
         )
         self.assertEqual(italic(italic("a")), italic("a"))
         self.assertEqual([c["command"] for c in menu()], ["start"])
@@ -99,3 +98,11 @@ class Messages(unittest.TestCase):
         gate = Limiter(lambda: 1)
         gate.block(301)
         self.assertEqual(gate.reserve("copyMessage", 43), 301)
+
+    def test_repeated_flood_formats_and_confirmed_send(self):
+        for desc in ("FLOOD_WAIT_86401", "FloodWait: 86401", "retry after 86401"):
+            result = classify("deleteMessages", {"description": desc}, 400)
+            self.assertEqual((result.kind, result.wait), ("flood", 86401))
+        data = {"ok": True, "result": {"message_id": 123}}
+        self.assertEqual(classify("copyMessage", data, 200, "30").kind, "ok")
+        self.assertEqual(classify("copyMessage", {}, 503, "30").kind, "unknown")

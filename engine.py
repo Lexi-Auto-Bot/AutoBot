@@ -6,7 +6,7 @@ from hashlib import sha256
 
 import broadcast
 import messages as ui
-from storage import Deferred, Queue, finish, inc, job, register, utc
+from storage import Deferred, Queue, finish, inc, job, register, show_reply, utc
 
 log = logging.getLogger("autobot")
 SETUP_SECONDS = 1800
@@ -69,7 +69,10 @@ class Engine(Queue):
         mode = flow.get("mode") if item["accepted"] < flow.get("until", 0) else None
         reply = None
         record = None
-        remove_input = cmd in ui.COMMANDS
+        remove_input = (msg.get("text") or "").lstrip().startswith("/")
+        # A different command must not leave an invisible input handler active.
+        if cmd in ("start", "stats"):
+            mode = None
         if cmd == "start":
             if s is not None:
                 inc(db, s, starts=1)
@@ -83,16 +86,24 @@ class Engine(Queue):
             cancelled = False
             if not mode or mode == "broadcast":
                 cancelled = broadcast.cancel(db, s, uid, now)
-            was_broadcast = cancelled or mode == "broadcast"
+            if cancelled:
+                reply = ui.card(
+                    "Broadcast cancelled",
+                    "No new deliveries will start. Check /stats for the final counts.",
+                    success=True,
+                )
+            elif mode:
+                reply = ui.card(
+                    "Setup cancelled",
+                    "Setup has ended. Your saved settings are unchanged.",
+                    success=True,
+                )
+            else:
+                reply = ui.card(
+                    "No active task",
+                    "There is no setup or broadcast in progress to cancel.",
+                )
             mode = None
-            reply = ui.card(
-                "Cancelled",
-                "Broadcast cancelled."
-                if was_broadcast
-                else "Setup cancelled. No changes were made.",
-                "🛑",
-                success=True,
-            )
         elif cmd in ("default", "empty"):
             db.settings.delete_one(
                 {"_id": "start_message" if cmd == "default" else "join_message"},
@@ -102,29 +113,28 @@ class Engine(Queue):
             reply = (
                 ui.card(
                     "Welcome Reset",
-                    "The built-in /start message has been restored.",
-                    "🔄",
+                    "The built-in welcome message will appear on /start.",
                     success=True,
                 )
                 if cmd == "default"
                 else ui.card(
                     "Join Message Disabled",
-                    "The saved post after join approval is now disabled.",
-                    "🧹",
+                    "Join requests will still be approved without a welcome message.",
                     success=True,
                 )
             )
         elif cmd == "stats":
             stats = db.stats.find_one({"_id": "global"}, session=s) or {}
             count = db.users.count_documents({}, hint="_id_", session=s)
-            reply = ui.analytics(stats, count, now - self.started)
-        elif mode and (msg.get("text") or "").lstrip().startswith("/"):
+            reply = ui.analytics(
+                stats, count, now - self.started, flow.get("last_report")
+            )
+        elif mode and remove_input:
             reply = ui.card(
                 "Waiting for message",
-                "Send the message you want to broadcast, or /cancel."
+                "Send the message to broadcast or use /cancel to exit."
                 if mode == "broadcast"
-                else "Please send text or supported media, or /cancel.",
-                "⏳",
+                else "Send text or supported media, or use /cancel to exit.",
             )
         elif mode == "broadcast":
             if db.jobs.find_one(
@@ -137,14 +147,11 @@ class Engine(Queue):
                 session=s,
             ):
                 reply = ui.card(
-                    "Broadcast Studio",
+                    "Broadcast in progress",
                     "A broadcast is in progress. Use /cancel to stop it.",
-                    "📣",
                 )
             else:
-                broadcast.snapshot(
-                    db, s, "b" + str(item["_id"]), msg, now, flow.get("reply_id")
-                )
+                broadcast.snapshot(db, s, "b" + str(item["_id"]), msg, now)
             mode = None
         elif mode in SETTINGS:
             saved = ui.saved_record(SETTINGS[mode], msg)
@@ -154,19 +161,17 @@ class Engine(Queue):
                 )
                 mode = None
                 reply = ui.card(
-                    "Saved Successfully",
-                    "Your message has been saved in the database.",
-                    "✅",
+                    "Message saved",
+                    "Your saved welcome message will now appear on /start."
+                    if saved["_id"] == "start_message"
+                    else "Your saved message will be used for future join requests.",
                     success=True,
                 )
             else:
                 reply = ui.card(
                     "Unsupported Message",
-                    "Please send text or supported media, or /cancel.",
-                    "⚠️",
+                    "Send text or supported media, or use /cancel to exit.",
                 )
-        elif not admin:
-            return self.patch(item, s, **finish(now))
         if admin:
             db.flows.update_one(
                 {"_id": uid},
@@ -194,15 +199,24 @@ class Engine(Queue):
         )
 
     def message(self, item):
+        msg = item["update"]["message"]
+        uid = msg["from"]["id"]
+        cmd = command_of(msg)
+        if item["lane"] == "admin" and uid not in self.admins and cmd != "start":
+            # Owner IDs may change while a privileged reply is parked.
+            self.patch(
+                item,
+                **finish(self.clock(), "unknown" if item.get("flight") else "revoked"),
+            )
+            return
         if item["stage"] == "new":
-            message = item["update"]["message"]
-            if item["lane"] == "admin" and command_of(message) == "stats":
+            if item["lane"] == "admin" and cmd == "stats":
                 action = job(
                     "a" + str(item["_id"]),
                     "maintenance",
                     self.clock(),
                     method="sendChatAction",
-                    payload={"chat_id": message["chat"]["id"], "action": "typing"},
+                    payload={"chat_id": uid, "action": "typing"},
                     parent=item["_id"],
                     parent_claim=item["claim"],
                 )
@@ -211,22 +225,18 @@ class Engine(Queue):
                     {"_id": action["_id"]}, {"$setOnInsert": action}, upsert=True
                 )
                 self.wake("maintenance")
-            if (
-                item["lane"] == "user"
-                and command_of(message) == "start"
-                and message["from"]["id"] not in self.admins
-            ):
+            if item["lane"] == "user" and cmd == "start" and uid not in self.admins:
                 # Public /start originally replied before registration. Its durable reply
                 # stage lets the same completion transaction handle crash recovery.
                 self.prepare(item, None)
             else:
                 item.update(self.transaction(lambda s: self.prepare(item, s)))
-            if item["lane"] == "admin":
+            if item["lane"] == "admin" and (
+                cmd == "cancel" or (item["status"] == "done" and not cmd)
+            ):
                 self.wake("bulk")
             if item["status"] == "done":
                 return
-        msg = item["update"]["message"]
-        uid = msg["from"]["id"]
         if item.get("record"):
             reply = self.saved(item, uid, msg["from"], {})
         else:
@@ -241,57 +251,52 @@ class Engine(Queue):
                 register(self.db, s, uid, utc(item["accepted"]))
                 inc(self.db, s, starts=1)
             if reply.kind == "ok":
-                flow = self.db.flows.find_one({"_id": uid}, session=s) or {}
-                obsolete = []
-                if item["remove_input"]:
-                    obsolete.append(msg["message_id"])
-                if flow.get("shown", 0) < msg["message_id"]:
-                    if flow.get("reply_id"):
-                        obsolete.append(flow["reply_id"])
-                    self.db.flows.update_one(
-                        {"_id": uid},
-                        {
-                            "$set": {
-                                "shown": msg["message_id"],
-                                "reply_id": reply.value["message_id"],
-                                "expires": utc(self.clock() + 7 * 86400),
-                            }
-                        },
-                        upsert=True,
-                        session=s,
-                    )
-                else:
-                    obsolete.append(reply.value["message_id"])
-                if obsolete:
-                    self.db.jobs.insert_one(
-                        job(
-                            "d" + str(item["_id"]),
-                            "maintenance",
-                            self.clock(),
-                            method="deleteMessages",
-                            payload={"chat_id": uid, "message_ids": obsolete},
-                        ),
-                        session=s,
-                    )
+                show_reply(
+                    self.db,
+                    s,
+                    self.clock(),
+                    "d" + str(item["_id"]),
+                    uid,
+                    msg["message_id"],
+                    reply.value["message_id"],
+                    command=item["remove_input"],
+                )
+            elif cmd in (*SETTINGS, "broadcast"):
+                # A rejected or ambiguous setup prompt must never arm a hidden broadcast.
+                self.db.flows.update_one(
+                    {"_id": uid, "last": msg["message_id"]},
+                    {"$set": {"mode": None, "until": 0}},
+                    session=s,
+                )
             return self.patch(
                 item, s, **finish(self.clock(), reply.kind, reason=reply.reason)
             )
 
         item.update(self.transaction(complete))
-        self.wake("maintenance")
+        if reply.kind == "ok":
+            self.wake("maintenance")
 
     def saved(self, item, target, user, chat):
         record = item["record"]
         template = record.get("text") or record.get("caption") or ""
         if item.get("flight"):
             return self.call(item, item["flight"], {})
-        if "{bot_mention}" in template and not self.metadata:
+        metadata = item.get("bot_identity") or self.metadata
+        if "{bot_mention}" in template and not metadata:
             reply = self.call(item, "getMe", {})
             if reply.kind != "ok":
                 return reply
-            self.metadata = reply.value
+            self.metadata = metadata = reply.value
+        if "{bot_mention}" in template and not item.get("bot_identity"):
+            # Keep this render stable when the API call must resume in a fresh process.
+            self.patch(
+                item,
+                bot_identity={
+                    k: metadata[k] for k in ("first_name", "username") if k in metadata
+                },
+            )
         method, payload = ui.content(
-            record, target, user, chat, self.metadata or {}, item.get("fallback", False)
+            record, target, user, chat, metadata or {}, item.get("fallback", False)
         )
         reply = self.call(item, method, payload)
         if (
@@ -360,7 +365,7 @@ class Engine(Queue):
             )
             if result.kind == "ok" and joined:
                 self.approval(item, True, "membership_confirmed")
-            elif item["verify_reason"] == "absent_or_member":
+            elif result.kind != "ok" or item["verify_reason"] == "absent_or_member":
                 self.approval(
                     item, False, "absent" if result.kind == "ok" else "unverified"
                 )
@@ -399,7 +404,8 @@ class Engine(Queue):
         payload = item["payload"]
         # Native actions expire when the parent claim completes, even after FloodWait.
         if method == "sendChatAction" and (
-            self.clock() > item["accepted"] + 5
+            payload["chat_id"] not in self.admins
+            or self.clock() > item["accepted"] + 5
             or not self.db.jobs.find_one(
                 {
                     "_id": item["parent"],

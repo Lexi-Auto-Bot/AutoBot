@@ -53,10 +53,6 @@ def classify(method, data, status=200, header=None):
     params = data.get("parameters")
     seconds = parse_wait(params.get("retry_after")) if isinstance(params, dict) else 0
     code = data.get("error_code", status)
-    match = re.search(r"(?:retry after |flood_wait_)(\d+)", desc)
-    if status == 429 or code == 429 or seconds or match or header:
-        wait = max(seconds, parse_wait(header), parse_wait(match[1]) if match else 0)
-        return Outcome("flood", wait=wait or 1)
     if status == 200 and data.get("ok") is True and "result" in data:
         result = data["result"]
         if sending(method) and (
@@ -64,6 +60,16 @@ def classify(method, data, status=200, header=None):
         ):
             return Outcome("unknown", reason="invalid_response")
         return Outcome("ok", result)
+    # A successful send wins over incidental rate-limit headers. Never replay it.
+    match = re.search(
+        r"\b(?:retry[ _-]+after|flood[ _-]*wait)[ _:=-]*(\d+(?:\.\d+)?)", desc
+    )
+    wait = max(seconds, parse_wait(header), parse_wait(match[1]) if match else 0)
+    if status == 429 or code == 429 or seconds or match:
+        return Outcome("flood", wait=wait or 1)
+    # A proxy may return Retry-After on a 503 after Telegram accepted the POST.
+    if wait and (not sending(method) or data.get("ok") is False):
+        return Outcome("flood", wait=wait)
     if method == "editMessageText" and "message is not modified" in desc:
         return Outcome("ok", True)
     if code in (401, 404):

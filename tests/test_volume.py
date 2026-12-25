@@ -15,7 +15,7 @@ class RangeStore:
 
     def __init__(self, size):
         self.size = size
-        self.db = self.users = self.pages = self.jobs = self
+        self.db = self.users = self.pages = self.jobs = self.flows = self
         self.expected = 0
         self.copies = 0
         self.max_page = 0
@@ -47,7 +47,12 @@ class RangeStore:
         else:
             self.item = doc
 
+    def wake(self, lane):
+        pass
+
     def find_one(self, query, projection):
+        if "shown" in projection:
+            return {}
         start = query["part"] * PAGE
         return {"ids": list(range(start, min(start + PAGE, self.size)))}
 
@@ -64,7 +69,9 @@ class RangeStore:
         return Outcome("ok", {"message_id": 123})
 
     def transaction(self, work):
-        # Skip database-only finalization, covered in the replica set tests.
+        # Skip database-only UI tracking and finalization, covered in replica set tests.
+        if self.item["stage"] == "new":
+            return {"stage": "copy", "progress": 123}
         assert self.copies == self.size
         return {"stage": "report"}
 
