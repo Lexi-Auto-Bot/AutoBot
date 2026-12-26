@@ -9,9 +9,11 @@ AutoBot approves Telegram chat join requests and supports private welcome messag
 | `BOT_TOKEN` | Telegram bot token. Keep it in Render secrets. |
 | `MONGODB_URI` | Existing Atlas connection string. The database user needs read/write and index creation permissions. |
 | `MONGODB_DB` | Existing database name, default `joinbot`. Do not point a test bot at this database. |
-| `ADMIN_IDS`, `ADMIN_IDS_2`, `ADMIN_IDS_3`, `ADMIN_ID` | Positive Telegram IDs, separated by commas or semicolons. Without valid IDs, owner commands are disabled. |
+| `OWNER`, `OWNER_ID`, `OWNER_IDS`, `OWNER_<number>` | Each accepts one or more positive Telegram user IDs separated by commas. All matching variables are combined at startup. Spaces, blank entries and duplicates are ignored. |
 | `RENDER_EXTERNAL_URL` | Public HTTPS origin supplied by Render. |
 | `PORT` | Render port, default 10000. |
+
+Move your trusted IDs to the owner variables in Render and restart the service. Legacy admin variables no longer grant access. Numbered variables can have gaps. For example, `OWNER=101,202` and `OWNER_500=202,303` grant access to three owners. Without valid owner IDs, owner commands are disabled and pending broadcasts lose authorization. Public /start remains available.
 
 Render reads `.python-version`. Check for an overriding `PYTHON_VERSION` in the dashboard. Build with `pip install --only-binary=:all: -r requirements.txt && pip check`. Both `python main.py` and `gunicorn -c gunicorn.conf.py bot:app` use one process, four HTTP threads and the same lifecycle hooks. Keep preload disabled. Do not launch a second bot or a separate polling service. Never paste the webhook URL, credentials or message bodies into logs or issues.
 

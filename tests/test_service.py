@@ -123,7 +123,7 @@ class Lifecycle(unittest.TestCase):
             MONGODB_URI=URI,
             MONGODB_DB=self.cfg.database,
             RENDER_EXTERNAL_URL=self.cfg.public_url,
-            ADMIN_IDS="42",
+            OWNER_IDS="42",
         )
         base = f"http://127.0.0.1:{port}"
         proc = subprocess.Popen(

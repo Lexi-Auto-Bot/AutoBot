@@ -2,11 +2,13 @@
 
 import logging
 import os
+import re
 from dataclasses import dataclass
 from hashlib import sha256
 from urllib.parse import urlsplit
 
 log = logging.getLogger("autobot")
+OWNER_KEY = re.compile(r"OWNER(?:_IDS?|_[0-9]+)?")
 
 
 @dataclass(frozen=True, repr=False)
@@ -19,25 +21,26 @@ class Config:
 
     @classmethod
     def read(cls):
-        admins = set()
-        for key in ("ADMIN_IDS", "ADMIN_IDS_2", "ADMIN_IDS_3", "ADMIN_ID"):
-            for value in os.getenv(key, "").replace(";", ",").split(","):
-                value = value.strip()
-                if (
-                    value.isascii()
-                    and value.isdecimal()
-                    and 0 < len(value) <= 16
-                    and int(value) > 0
-                ):
-                    admins.add(int(value))
-                elif value:
-                    log.warning("Ignoring invalid admin ID in %s", key)
+        owners = set()
+        for key, raw in os.environ.items():
+            if not OWNER_KEY.fullmatch(key):
+                continue
+            for entry in raw.split(","):
+                value = entry.strip()
+                if not value:
+                    continue
+                if value.isascii() and value.isdecimal() and len(value) <= 16:
+                    uid = int(value)
+                    if 0 < uid < 2**53:
+                        owners.add(uid)
+                        continue
+                log.warning("Ignoring invalid owner ID in %s", key)
         return cls(
             os.getenv("BOT_TOKEN", "").strip(),
             os.getenv("MONGODB_URI", "").strip(),
             os.getenv("MONGODB_DB", "").strip() or "joinbot",
             os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/"),
-            frozenset(admins),
+            frozenset(owners),
         )
 
     @property

@@ -83,18 +83,43 @@ class Web(unittest.TestCase):
         self.service.healthy.return_value = True
         self.assertEqual(self.client.get("/health").json, {"ok": True})
 
-    def test_all_admin_environment_names(self):
-        with patch.dict(
-            os.environ,
-            {
-                "ADMIN_IDS": "1;2",
-                "ADMIN_IDS_2": "3",
-                "ADMIN_IDS_3": "4",
-                "ADMIN_ID": "5",
-            },
-            clear=True,
-        ):
-            self.assertEqual(Config.read().admins, {1, 2, 3, 4, 5})
+    def test_owner_lists_merge_and_deduplicate(self):
+        env = {
+            "OWNER": " 1, 2,1, ,",
+            "OWNER_ID": "2,3",
+            "OWNER_IDS": "4, 5",
+            "OWNER_0": "6",
+            "OWNER_3": " 7,8",
+            "OWNER_9999999999999999999": "9,10",
+            "OWNER_004": "11, 12",
+            "ADMIN_IDS": "13",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(Config.read().admins, frozenset(range(1, 13)))
+
+    def test_old_variables_and_similar_names_grant_nothing(self):
+        names = (
+            "ADMIN_ID",
+            "ADMIN_IDS",
+            "ADMIN_IDS_2",
+            "ADMIN_IDS_3",
+            "ADMIN",
+            "OWNER_",
+            "OWNER_ID_2",
+            "OWNER_1_EXTRA",
+            "OWNER_NAME",
+            "OWNER1",
+        )
+        with patch.dict(os.environ, dict.fromkeys(names, "42"), clear=True):
+            self.assertFalse(Config.read().admins)
+
+    def test_many_owners_and_invalid_values(self):
+        ids = range(5000000001, 5000001001)
+        raw = ",".join(map(str, ids)) + ",0,-2,bad,1.2,9007199254740992"
+        with patch.dict(os.environ, {"OWNER_81": raw}, clear=True):
+            with self.assertLogs("autobot", level="WARNING") as logs:
+                self.assertEqual(Config.read().admins, frozenset(ids))
+            self.assertNotIn("5000000001", str(logs.output))
 
     def test_connect_vs_read_timeout_and_reuse(self):
         api = Transport("fake")
