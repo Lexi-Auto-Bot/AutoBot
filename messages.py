@@ -5,14 +5,7 @@ import re
 from datetime import UTC, datetime
 
 COMMANDS = {
-    "start": "Start the bot",
-    "setstart": "Set welcome message",
-    "default": "Restore welcome message",
-    "joinmessage": "Set message after approval",
-    "empty": "Disable join message",
-    "broadcast": "Broadcast a copied message",
-    "stats": "View bot statistics",
-    "cancel": "Cancel setup or broadcast",
+    "start": "Hᴇʟʟᴏ Wᴏʀʟᴅ ✨",
 }
 # Telegram also includes document on animations.
 MEDIA = {
