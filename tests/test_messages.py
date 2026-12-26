@@ -15,7 +15,22 @@ class Messages(unittest.TestCase):
             "in your channel or group and allow me to invite users.</i>",
         )
         self.assertEqual(italic(italic("a")), italic("a"))
-        self.assertEqual([c["command"] for c in menu()], ["start"])
+        self.assertEqual(
+            menu(), [{"command": "start", "description": "Hᴇʟʟᴏ Wᴏʀʟᴅ ✨"}]
+        )
+        self.assertEqual(
+            {c["command"] for c in menu(True)},
+            {
+                "start",
+                "setstart",
+                "default",
+                "joinmessage",
+                "empty",
+                "broadcast",
+                "stats",
+                "cancel",
+            },
+        )
         self.assertEqual(len(menu(True)), 8)
 
     def test_media_copy_and_fallback(self):
@@ -106,3 +121,15 @@ class Messages(unittest.TestCase):
         data = {"ok": True, "result": {"message_id": 123}}
         self.assertEqual(classify("copyMessage", data, 200, "30").kind, "ok")
         self.assertEqual(classify("copyMessage", {}, 503, "30").kind, "unknown")
+
+    def test_exact_api_delay_and_uncertain_gateway(self):
+        rejection = {
+            "ok": False,
+            "parameters": {"retry_after": 72},
+            "description": "retry after 75",
+        }
+        for method in ("sendPhoto", "copyMessage", "editMessageText", "deleteMessages"):
+            self.assertEqual(classify(method, rejection, 429, "120").wait, 72)
+        for method in ("copyMessage", "sendMessage"):
+            reply = classify(method, {"description": "retry after 30"}, 503)
+            self.assertEqual(reply.kind, "unknown")

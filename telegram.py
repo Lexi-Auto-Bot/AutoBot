@@ -64,8 +64,14 @@ def classify(method, data, status=200, header=None):
     match = re.search(
         r"\b(?:retry[ _-]+after|flood[ _-]*wait)[ _:=-]*(\d+(?:\.\d+)?)", desc
     )
-    wait = max(seconds, parse_wait(header), parse_wait(match[1]) if match else 0)
-    if status == 429 or code == 429 or seconds or match:
+    # Telegram's structured delay takes precedence over proxy headers.
+    wait = seconds or (parse_wait(match[1]) if match else 0) or parse_wait(header)
+    if (
+        status == 429
+        or code == 429
+        or seconds
+        or (match and (status < 500 or data.get("ok") is False))
+    ):
         return Outcome("flood", wait=wait or 1)
     # A proxy may return Retry-After on a 503 after Telegram accepted the POST.
     if wait and (not sending(method) or data.get("ok") is False):

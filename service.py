@@ -118,6 +118,24 @@ class Service:
 
         schedule("webhook", "getWebhookInfo", {})
         schedule("menu", "setMyCommands", {"commands": menu()})
+        # Remove previously published chat overrides when an owner is revoked.
+        prior = db.runtime.find_one({"_id": "owner_menus"}) or {}
+        owners = set(prior.get("ids", [])) | set(self.config.admins)
+        if not prior:
+            for row in db.jobs.find({"_id": {"$regex": "^menu-[0-9]+$"}}, {"_id": 1}):
+                owners.add(int(row["_id"][5:]))
+        if owners:
+            db.runtime.update_one(
+                {"_id": "owner_menus"},
+                {"$addToSet": {"ids": {"$each": sorted(owners)}}},
+                upsert=True,
+            )
+        for owner in sorted(owners - self.config.admins):
+            schedule(
+                f"revoke-menu-{owner}",
+                "deleteMyCommands",
+                {"scope": {"type": "chat", "chat_id": owner}},
+            )
         for owner in sorted(self.config.admins):
             schedule(
                 f"menu-{owner}",

@@ -448,12 +448,19 @@ class Engine(Queue):
                 "drop_pending_updates": False,
                 "max_connections": 4,
             }
+        if method == "deleteMyCommands" and payload["scope"]["chat_id"] in self.admins:
+            self.patch(item, **finish(self.clock(), "superseded", payload=None))
+            return
         if method == "setMyCommands":
             scope = payload.get("scope", {})
             if scope and scope["chat_id"] not in self.admins:
                 self.patch(item, **finish(self.clock(), "revoked", payload=None))
                 return
         reply = self.call(item, method, payload)
+        if method == "deleteMyCommands" and reply.kind == "ok":
+            self.db.runtime.update_one(
+                {"_id": "owner_menus"}, {"$pull": {"ids": payload["scope"]["chat_id"]}}
+            )
         if method == "setWebhook" and reply.kind == "ok":
             self.db.runtime.update_one(
                 {"_id": "webhook"}, {"$set": {"fingerprint": fingerprint}}, upsert=True

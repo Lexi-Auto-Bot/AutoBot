@@ -47,6 +47,19 @@ class Lifecycle(unittest.TestCase):
         self.client.drop_database(self.db.name)
         self.client.close()
 
+    def test_revoke_old_menus(self):
+        service = Service(self.cfg)
+        service.initialize()
+        try:
+            self.db.runtime.insert_one({"_id": "owner_menus", "ids": [42, 66]})
+            service.setup()
+            stale = self.db.jobs.find_one({"method": "deleteMyCommands"})
+            self.assertEqual(stale["payload"]["scope"], {"type": "chat", "chat_id": 66})
+            owner = self.db.jobs.find_one({"_id": "menu-42"})
+            self.assertEqual(len(owner["payload"]["commands"]), 8)
+        finally:
+            service.stop()
+
     def test_leader_and_registration(self):
         calls = []
 
