@@ -6,6 +6,13 @@ from datetime import UTC, datetime
 
 COMMANDS = {
     "start": "Hᴇʟʟᴏ Wᴏʀʟᴅ ✨",
+    "setstart": "Sᴇᴛ Wᴇʟᴄᴏᴍᴇ Mᴇssᴀɢᴇ",
+    "default": "Rᴇsᴇᴛ Wᴇʟᴄᴏᴍᴇ Mᴇssᴀɢᴇ",
+    "joinmessage": "Sᴇᴛ Jᴏɪɴ Mᴇssᴀɢᴇ",
+    "empty": "Cʟᴇᴀʀ Jᴏɪɴ Mᴇssᴀɢᴇ",
+    "broadcast": "Sᴇɴᴅ Bʀᴏᴀᴅᴄᴀsᴛ",
+    "stats": "Vɪᴇᴡ Bᴏᴛ Sᴛᴀᴛɪsᴛɪᴄs",
+    "cancel": "Cᴀɴᴄᴇʟ Aᴄᴛɪᴠᴇ Tᴀsᴋ",
 }
 # Telegram also includes document on animations.
 MEDIA = {
